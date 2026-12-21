@@ -120,6 +120,10 @@ pub fn with_spooler<T>(f: impl FnOnce() -> T) -> T {
     if HOLDING.get() {
         return f();
     }
+    #[cfg(test)]
+    if matches!(SPOOLER.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+        tests::spooler_waited();
+    }
     let _held = SPOOLER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     holding(f)
 }
@@ -196,23 +200,30 @@ fn keep<T>(kept: &Kept<T>, source: Option<&PrinterSource>, value: T) {
 
 /// Lists the printers; called with the spooler lock held.
 fn list_system_printers(s: &Session) -> Vec<craft_print::Printer> {
-    let list = match stand_in_printers(s.printer_source(), cfg!(target_arch = "wasm32")) {
+    list_printers_from(s.printer_source())
+}
+
+/// Lists the printers of a session whose `printer_source` is `source`; called with the spooler
+/// lock held.
+fn list_printers_from(source: Option<&PrinterSource>) -> Vec<craft_print::Printer> {
+    let list = match stand_in_printers(source, cfg!(target_arch = "wasm32")) {
         Some(source) => source(),
         None => {
             SYSTEM_LISTINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             system_printers_now()
         }
     };
-    keep(&LAST_PRINTERS, s.printer_source(), list.clone());
+    keep(&LAST_PRINTERS, source, list.clone());
     list
 }
 
-/// The system's printers. craft-print asks each Windows driver about two-sided printing through
-/// prntvpt.dll; without it, list the spooler's printers through GDI instead (#8272). Like
-/// `craft_print::printers`, a listing that fails is an empty list.
+/// The system's printers, names and default only. `craft_print::printer_queues` lists the spooler's
+/// queues without reading any driver's capabilities, so a printer that is off or asleep does not
+/// hold up the list; `file.printers` uses only the names and the default. Without prntvpt.dll,
+/// list the spooler's printers through GDI instead (#8272). A listing that fails is an empty list.
 fn system_printers_now() -> Vec<craft_print::Printer> {
     if require_print_tickets().is_ok() {
-        return craft_print::printers();
+        return craft_print::printer_queues();
     }
     craft_print::rgb::printers()
         .unwrap_or_default()
@@ -487,8 +498,12 @@ fn cups_spool(job: &PrintJob) -> std::result::Result<String, SpoolError> {
 /// `craft-print` (`lpstat`, the Windows spooler) where that is the route; over IPP for a named
 /// server and where there is no `lp` (a sandbox).
 fn system_printers(s: &mut Session, p: &Value) -> Result<Value> {
-    let named = p.get("printServer").and_then(Value::as_str).filter(|v| !v.is_empty());
-    if named.is_none() && (stand_in_printers(s.printer_source(), cfg!(target_arch = "wasm32")).is_some() || system_spooler().is_some()) {
+    let named = match p.get("printServer") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(server)) => (!server.is_empty()).then_some(server.as_str()),
+        Some(_) => return Err(bad("file.printers", "`printServer` must be a string")),
+    };
+    if !lists_over_ipp(s, p) {
         return Ok(printers_answer(system_printer_list(s)));
     }
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
@@ -514,6 +529,13 @@ fn system_printers(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = named;
         Ok(json!({"server": Value::Null, "default": Value::Null, "printers": [], "note": "listing printers is not available on this platform yet"}))
     }
+}
+
+/// Whether `file.printers` with the params `p` asks a print server over IPP instead of the
+/// local spooler: for a named `printServer`, and where there is no stand-in and no `lp`.
+fn lists_over_ipp(s: &Session, p: &Value) -> bool {
+    p.get("printServer").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+        || (stand_in_printers(s.printer_source(), cfg!(target_arch = "wasm32")).is_none() && system_spooler().is_none())
 }
 
 // ---------- PDF ----------
@@ -748,6 +770,11 @@ fn marks_ops(m: Marks, (x, y, w, h): (f64, f64, f64, f64)) -> String {
 
 /// A one-page PDF.
 pub fn print_pdf(page: &PrintPage) -> Vec<u8> {
+    print_pdf_pages(page, false)
+}
+
+/// Writes the composite image or the four process plates on identical sheets.
+fn print_pdf_pages(page: &PrintPage, separations: bool) -> Vec<u8> {
     let mut out: Vec<u8> = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
     let mut offsets: Vec<usize> = Vec::new();
     let mut obj = |out: &mut Vec<u8>, body: &[u8]| {
@@ -759,16 +786,6 @@ pub fn print_pdf(page: &PrintPage) -> Vec<u8> {
     let img = &page.image;
     let (pw, ph) = page.paper;
     let (x, y, w, h) = page.rect;
-    // 1 catalog, 2 pages, 3 page, 4 contents, 5 image, 6 font, 7 ICC (optional).
-    obj(&mut out, b"<< /Type /Catalog /Pages 2 0 R >>");
-    obj(&mut out, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-    obj(
-        &mut out,
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}] /Resources << /XObject << /Im0 5 0 R >> /Font << /F1 6 0 R >> >> /Contents 4 0 R >>"
-        )
-        .as_bytes(),
-    );
     // An explicit white page, so every viewer (and rasteriser) shows paper, not transparency.
     let mut content = format!("q 1 g 0 0 {pw:.2} {ph:.2} re f Q\n");
     if page.emulsion_down {
@@ -787,30 +804,60 @@ pub fn print_pdf(page: &PrintPage) -> Vec<u8> {
     if page.emulsion_down {
         content.push_str("Q\n");
     }
-    let c = deflate(content.as_bytes());
-    let mut body = format!("<< /Length {} /Filter /FlateDecode >>\nstream\n", c.len()).into_bytes();
-    body.extend_from_slice(&c);
-    body.extend_from_slice(b"\nendstream");
-    obj(&mut out, &body);
+    let content = deflate(content.as_bytes());
+    let page_count = if separations { 4 } else { 1 };
+    // Catalog and page tree, then a page, contents and image per sheet, then the font and optional ICC.
+    let font = 3 + 3 * page_count;
     let device = match img.channels {
         1 => "/DeviceGray",
         4 => "/DeviceCMYK",
         _ => "/DeviceRGB",
     };
-    let cs = if img.icc.is_some() { "[/ICCBased 7 0 R]".to_string() } else { device.to_string() };
-    let z = deflate(&img.data);
-    let mut body = format!(
-        "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs} /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
-        img.width,
-        img.height,
-        z.len()
-    )
-    .into_bytes();
-    body.extend_from_slice(&z);
-    body.extend_from_slice(b"\nendstream");
-    obj(&mut out, &body);
+    let mut kids = String::new();
+    for index in 0..page_count {
+        use std::fmt::Write as _;
+        let _ = write!(kids, "{} 0 R ", 3 + 3 * index);
+    }
+    obj(&mut out, b"<< /Type /Catalog /Pages 2 0 R >>");
+    obj(&mut out, format!("<< /Type /Pages /Kids [{}] /Count {page_count} >>", kids.trim_end()).as_bytes());
+    for index in 0..page_count {
+        let page_id = 3 + 3 * index;
+        let contents = page_id + 1;
+        let image = page_id + 2;
+        obj(
+            &mut out,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}] /Resources << /XObject << /Im0 {image} 0 R >> /Font << /F1 {font} 0 R >> >> /Contents {contents} 0 R >>"
+            )
+            .as_bytes(),
+        );
+        let mut body = format!("<< /Length {} /Filter /FlateDecode >>\nstream\n", content.len()).into_bytes();
+        body.extend_from_slice(&content);
+        body.extend_from_slice(b"\nendstream");
+        obj(&mut out, &body);
+
+        let (cs, data) = if separations {
+            debug_assert_eq!(img.channels, 4);
+            // CMYK stores ink coverage, while DeviceGray stores light. Full ink prints black.
+            let plane = img.data.as_chunks::<4>().0.iter().map(|pixel| 255 - pixel[index]).collect::<Vec<_>>();
+            ("/DeviceGray".to_string(), deflate(&plane))
+        } else {
+            let cs = if img.icc.is_some() { format!("[/ICCBased {} 0 R]", font + 1) } else { device.to_string() };
+            (cs, deflate(&img.data))
+        };
+        let mut body = format!(
+            "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs} /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+            img.width,
+            img.height,
+            data.len(),
+        )
+        .into_bytes();
+        body.extend_from_slice(&data);
+        body.extend_from_slice(b"\nendstream");
+        obj(&mut out, &body);
+    }
     obj(&mut out, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
-    if let Some(icc) = &img.icc {
+    if !separations && let Some(icc) = &img.icc {
         let z = deflate(icc);
         let mut body = format!("<< /N {} /Alternate {device} /Filter /FlateDecode /Length {} >>\nstream\n", img.channels, z.len()).into_bytes();
         body.extend_from_slice(&z);
@@ -830,9 +877,42 @@ pub fn print_pdf(page: &PrintPage) -> Vec<u8> {
 
 /// The flattened, colour-handled document as 8-bit samples in its print colour space.
 fn print_image(doc: &Document, p: &Value, cmd: &str) -> Result<(PrintImage, Value)> {
+    // RGB and Grayscale: the composite (16 B a pixel), its copy over the paper (16 B) and the
+    // 8-bit output (up to 3 B), over the whole canvas, refused past the working budget before
+    // anything is rendered. A CMYK print peaks at 44 B (below). A print that converts the
+    // document first (to the printer's profile, or out of a mode that doesn't print) isn't known
+    // to end in RGB, so it is charged 44 B, and keeps each converted layer beside that: its
+    // stored tiles at up to 20 B a pixel (five 32-bit channels), once per conversion (the
+    // print's own session keeps the step before as its history).
+    let handling = p.get("colorHandling").and_then(Value::as_str).unwrap_or("printerManages");
+    let managed = matches!(handling, "photocraftManages" | "photoshopManages");
+    let to_rgb = !matches!(doc.mode, ColorMode::Rgb | ColorMode::Grayscale | ColorMode::Cmyk);
+    let conversions = u64::from(managed) + u64::from(to_rgb);
+    let charge = if conversions > 0 || doc.mode == ColorMode::Cmyk { 44 } else { 36 };
+    let converted = if conversions == 0 {
+        0
+    } else {
+        let tile_px = (photocraft_geom::TILE_SIZE as u64).pow(2);
+        let tiles = doc.walk().iter().filter_map(|(_, _, l)| l.surface()).map(|s| s.tile_count() as u64).fold(0u64, u64::saturating_add);
+        let layers = tiles.saturating_mul(tile_px).saturating_mul(20).saturating_mul(conversions);
+        // A Multichannel document's mode change builds one canvas-sized RGB surface from its
+        // channels, whatever layers it has (the other modes convert layer by layer): charged by
+        // its whole tiles at the document's depth. A profile conversion after it converts that
+        // surface beside the one kept as history, at the profile's width: charged as CMYK (five
+        // channels), the widest it can be.
+        let canvas = if doc.mode == ColorMode::Multichannel {
+            let rgb = photocraft_raster::tile_storage_bytes(doc.bounds(), &Document::pixel_format_for(ColorMode::Rgb, doc.depth));
+            let profiled =
+                if managed { photocraft_raster::tile_storage_bytes(doc.bounds(), &Document::pixel_format_for(ColorMode::Cmyk, doc.depth)) } else { 0 };
+            rgb.saturating_add(profiled)
+        } else {
+            0
+        };
+        layers.saturating_add(canvas)
+    };
+    crate::allocation::check_dense_with(doc.bounds(), charge, converted, "printing")?;
     let mut t = Session::new();
     t.add_document(doc.clone(), None);
-    let handling = p.get("colorHandling").and_then(Value::as_str).unwrap_or("printerManages");
     let mut info = json!({"colorHandling": handling});
     if !matches!(doc.mode, ColorMode::Rgb | ColorMode::Grayscale | ColorMode::Cmyk) {
         t.execute("image.mode.rgb", json!({}))?;
@@ -848,11 +928,12 @@ fn print_image(doc: &Document, p: &Value, cmd: &str) -> Result<(PrintImage, Valu
             info["bpc"] = json!(bpc);
         }
         "printerManages" | "noColorManagement" => {}
-        "separations" => return Err(bad(cmd, "Separations printing is not supported; use photocraftManages with a CMYK printer profile")),
-        h => return Err(bad(cmd, format!("unknown colorHandling `{h}` (printerManages|photocraftManages|noColorManagement)"))),
+        "separations" if doc.mode == ColorMode::Cmyk => {}
+        "separations" => return Err(bad(cmd, "separations needs a CMYK document")),
+        h => return Err(bad(cmd, format!("unknown colorHandling `{h}` (printerManages|photocraftManages|noColorManagement|separations)"))),
     }
     let d = &t.active().ok_or(EngineError::NoDocument)?.doc;
-    let icc = if handling == "noColorManagement" { None } else { d.icc_profile.as_ref().map(|v| v.to_vec()) };
+    let icc = if matches!(handling, "noColorManagement" | "separations") { None } else { d.icc_profile.as_ref().map(|v| v.to_vec()) };
     // RGB and Grayscale: the composite over white is the print image (no layer flatten).
     if matches!(d.mode, ColorMode::Rgb | ColorMode::Grayscale) {
         let gray = d.mode == ColorMode::Grayscale;
@@ -862,6 +943,9 @@ fn print_image(doc: &Document, p: &Value, cmd: &str) -> Result<(PrintImage, Valu
             if gray { buf.px.iter().map(|p| to8(p[0])).collect() } else { buf.px.iter().flat_map(|p| [to8(p[0]), to8(p[1]), to8(p[2])]).collect() };
         return Ok((PrintImage { width: d.size.width, height: d.size.height, channels: if gray { 1 } else { 3 }, data, icc }, info));
     }
+    // CMYK: the flattened surface (up to 20 B a pixel at 32 bits), its five floats (20 B) and
+    // the 8-bit output (4 B) at once.
+    crate::allocation::check_dense(d.bounds(), 44, "printing")?;
     t.execute("layer.flattenImage", json!({}))?;
     let d = &t.active().ok_or(EngineError::NoDocument)?.doc;
     let fmt = d.pixel_format();
@@ -1021,8 +1105,26 @@ pub fn layout(doc: &Document, p: &Value, cmd: &str) -> Result<PrintLayout> {
     Ok(PrintLayout { paper: (pw, ph), rect: (x, y, w, h), scale, marks, emulsion_down })
 }
 
+/// The check Print One Copy leaves to its print job when the printers could not be listed without
+/// waiting: the job lists the printers of `source` (the session's `printer_source`) before it
+/// sends. When they no longer list the printer of the `remembered` settings, the job drops it and
+/// its driver settings and applies the caller's `overrides` again, as Print One Copy does when
+/// the list can be read at once.
+struct Recheck {
+    source: Option<PrinterSource>,
+    remembered: Value,
+    overrides: Value,
+    cmyk: bool,
+}
+
 /// Lays out, renders and (unless dry-run) spools a print. Shared by Print and Print One Copy.
-fn do_print(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
+/// `recheck` is set when a session's printer list could not be read without waiting.
+fn do_print(s: &mut Session, p: &Value, cmd: &str, recheck: Option<Recheck>) -> Result<Value> {
+    do_print_remembering(s, p, p, cmd, recheck)
+}
+
+/// [`do_print`] that prints `p` but remembers `remembered` as the last print's settings.
+fn do_print_remembering(s: &mut Session, p: &Value, remembered: &Value, cmd: &str, recheck: Option<Recheck>) -> Result<Value> {
     let output = p.get("output").and_then(Value::as_str).filter(|v| !v.is_empty());
     let send = p.get("send").and_then(Value::as_bool).unwrap_or(output.is_none());
     let dry = p.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
@@ -1033,8 +1135,8 @@ fn do_print(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let doc = d.doc.clone();
     let doc_id = doc.id;
     let label_text = label_text(d, p);
-    let params = p.clone();
-    let worker_params = params.clone();
+    let mut worker_params = p.clone();
+    let mut remembered = remembered.clone();
     let command = cmd.to_string();
     let spooler = s.print_spooler().cloned();
     if send && !dry {
@@ -1046,10 +1148,24 @@ fn do_print(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
             false,
             move |ctx| {
                 ctx.progress(0.0, "Print");
-                render_and_spool(&doc, &worker_params, &command, spooler.as_ref(), label_text)
+                if let Some(Recheck { source, remembered: base, overrides, cmyk }) = recheck.filter(|_| !printing_disabled()) {
+                    // An unknown paper fails before the wait for the spooler.
+                    paper(&worker_params, &command)?;
+                    let listed = with_spooler(|| list_printers_from(source.as_ref()));
+                    let names: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
+                    let mut checked = base.clone();
+                    drop_vanished_printer(&mut checked, &names);
+                    if checked != base {
+                        let (kept, fitted) = one_copy(checked, &overrides, cmyk);
+                        worker_params = fitted;
+                        remembered = kept;
+                    }
+                }
+                render_and_spool(&doc, &worker_params, &command, spooler.as_ref(), label_text).map(|result| (result, remembered))
             },
-            move |s, result| {
-                remember_print(s, &params);
+            move |s, (result, remembered)| {
+                // The settings the job remembers: without a printer the job found removed.
+                remember_print(s, &remembered);
                 // A user can switch tabs while printing. Hooks belong to the source document;
                 // a closed source has no document left to modify, as for background saves.
                 let viewed = s.active().map(|st| st.doc.id);
@@ -1065,7 +1181,7 @@ fn do_print(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
         );
     }
     let result = render_and_spool(&doc, p, cmd, spooler.as_ref(), label_text)?;
-    remember_print(s, p);
+    remember_print(s, &remembered);
     crate::automate_cmds::fire_event(s, "print");
     Ok(result)
 }
@@ -1113,21 +1229,9 @@ fn driver_printable(p: &Value) -> Option<Value> {
 /// The document's tab title without a view (#14142): "name (Layer 1, RGB/8)", the name, the active layer unless it
 /// is the Background, and the mode and depth, as the tab shows them for a document at the given zoom.
 fn headless_title(d: &crate::DocState) -> String {
-    use photocraft_doc::ColorMode;
     let doc = &d.doc;
     let layer = d.active_layer.and_then(|id| doc.layer(id)).filter(|l| !doc.is_background(l.id)).map(|l| format!("{}, ", l.name)).unwrap_or_default();
-    let bits = doc.depth.bits();
-    let mode = match doc.mode {
-        ColorMode::Rgb => format!("RGB/{bits}"),
-        ColorMode::Grayscale => format!("Gray/{bits}"),
-        ColorMode::Cmyk => format!("CMYK/{bits}"),
-        ColorMode::Lab => format!("Lab/{bits}"),
-        ColorMode::Duotone => format!("Duotone/{bits}"),
-        ColorMode::Multichannel => format!("Multichannel/{bits}"),
-        ColorMode::Indexed => "Index".to_string(),
-        ColorMode::Bitmap => "Bitmap".to_string(),
-    };
-    format!("{} ({layer}{mode})", doc.name)
+    format!("{} ({layer}{})", doc.name, d.tab_mode_and_depth())
 }
 
 /// The text of the page label (#14142): the document window's title, then the unsaved mark. A shell that has the
@@ -1171,10 +1275,16 @@ fn render_and_spool(doc: &Document, p: &Value, cmd: &str, spooler: Option<&Spool
             "copies": copies, "command": Value::Null, "sent": true, "spooler": printed, "color": color,
         }));
     }
-    if native && printer_settings(p)?.is_some() {
+    let separations = handling == "separations";
+    let driver_settings = if native { printer_settings(p)? } else { None };
+    if !separations && driver_settings.is_some() {
         return Err(other("the selected color profile or page text requires PDF printing. Save as PDF, or clear Print Settings to use PDF printing."));
     }
-    let pdf = print_pdf(&page);
+    let driver_settings = match driver_settings {
+        Some(settings) => Some(craft_print::DriverSettings::new(printer_name(p)?, settings)),
+        None => None,
+    };
+    let pdf = if separations { print_pdf_pages(&page, true) } else { print_pdf(&page) };
     let pdf_len = pdf.len();
     let duplex = match p.get("duplex").and_then(Value::as_str) {
         None => None,
@@ -1185,7 +1295,9 @@ fn render_and_spool(doc: &Document, p: &Value, cmd: &str, spooler: Option<&Spool
     };
     let job = craft_print::Job {
         duplex,
-        grayscale: p.get("grayscale").and_then(Value::as_bool).unwrap_or(false),
+        grayscale: separations || p.get("grayscale").and_then(Value::as_bool).unwrap_or(false),
+        grey_pages: separations,
+        driver_settings,
         printer: p.get("printer").and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string),
         copies,
         title: doc.name.clone(),
@@ -1299,10 +1411,10 @@ fn native_rgb_compatible(page: &PrintPage, handling: &str) -> bool {
         && page.label.as_deref().is_none_or(str::is_empty)
 }
 
-/// The `run_params` hook: the journal (recorded actions, Batch) keeps a print without the label text the dialog
+/// The `run_params` hook: the journal (recorded actions, Batch) keeps a print without the label text the desktop
 /// passed. That is the title of the document printed then; played on another document, the label is its own.
 pub(crate) fn journal_params(_: &Session, id: &str, p: &mut Value) {
-    if id == "file.print"
+    if matches!(id, "file.print" | "file.printOneCopy")
         && let Some(o) = p.as_object_mut()
     {
         o.remove("labelText");
@@ -1353,6 +1465,26 @@ pub fn last_print(s: &Session) -> Option<Value> {
     s.file_menu.last_print.clone().or_else(|| s.prefs().dialogs.get(REMEMBERED).filter(|v| v.is_object()).cloned())
 }
 
+/// The printer profile the Print dialog offers first for PhotoCraft Manages Colors.
+pub const DEFAULT_PRINTER_PROFILE: &str = "coated-cmyk";
+
+/// Separations print only a CMYK document. Remembered settings that chose them fall back to
+/// PhotoCraft Manages Colors on any other document, for Print One Copy as for the Print dialog
+/// (#23552), with the dialog's default printer profile when none (or no usable name) was
+/// remembered: separations ignore the profile, so it may have been null or empty.
+pub fn fit_color_handling(settings: &mut Value, cmyk: bool) {
+    if cmyk || settings.get("colorHandling").and_then(Value::as_str) != Some("separations") {
+        return;
+    }
+    let named = settings.get("printerProfile").and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty());
+    if let Some(o) = settings.as_object_mut() {
+        o.insert("colorHandling".into(), json!("photocraftManages"));
+        if !named {
+            o.insert("printerProfile".into(), json!(DEFAULT_PRINTER_PROFILE));
+        }
+    }
+}
+
 /// The `printer` parameter, or the system's default printer.
 fn printer_name(p: &Value) -> Result<String> {
     if let Some(name) = p.get("printer").and_then(Value::as_str).filter(|v| !v.trim().is_empty()) {
@@ -1391,6 +1523,79 @@ pub fn turned_settings(settings: &craft_print::rgb::DevMode, landscape: bool) ->
     let orientation = if landscape { DMORIENT_LANDSCAPE } else { DMORIENT_PORTRAIT };
     b.get_mut(DM_ORIENTATION_AT..DM_ORIENTATION_AT + 2).ok_or_else(short)?.copy_from_slice(&orientation.to_le_bytes());
     craft_print::rgb::DevMode::from_bytes(b).map_err(other)
+}
+
+/// `dmPaperSize`, `dmPaperLength` and `dmPaperWidth` in DEVMODEW (after `dmOrientation`), and their
+/// `dmFields` bits. The length and width are tenths of a millimetre.
+const DM_PAPER_SIZE_AT: usize = 78;
+const DM_PAPER_LENGTH_AT: usize = 80;
+const DM_PAPER_WIDTH_AT: usize = 82;
+const DM_PAPERSIZE: u32 = 0x2;
+const DM_PAPERLENGTH: u32 = 0x4;
+const DM_PAPERWIDTH: u32 = 0x8;
+
+/// The standard `DMPAPER_` codes (wingdi.h) a driver may name its paper by alone, with their
+/// portrait sizes in millimetres. Codes from `DMPAPER_USER` (256) on are a driver's own forms.
+const DMPAPER_SIZES_MM: &[(i16, f64, f64)] = &[
+    (1, 215.9, 279.4),    // DMPAPER_LETTER
+    (2, 215.9, 279.4),    // DMPAPER_LETTERSMALL
+    (3, 279.4, 431.8),    // DMPAPER_TABLOID
+    (5, 215.9, 355.6),    // DMPAPER_LEGAL
+    (6, 139.7, 215.9),    // DMPAPER_STATEMENT
+    (7, 184.15, 266.7),   // DMPAPER_EXECUTIVE
+    (8, 297.0, 420.0),    // DMPAPER_A3
+    (9, 210.0, 297.0),    // DMPAPER_A4
+    (10, 210.0, 297.0),   // DMPAPER_A4SMALL
+    (11, 148.0, 210.0),   // DMPAPER_A5
+    (12, 257.0, 364.0),   // DMPAPER_B4 (JIS)
+    (13, 182.0, 257.0),   // DMPAPER_B5 (JIS)
+    (14, 215.9, 330.2),   // DMPAPER_FOLIO
+    (17, 279.4, 431.8),   // DMPAPER_11X17
+    (20, 104.775, 241.3), // DMPAPER_ENV_10
+    (27, 110.0, 220.0),   // DMPAPER_ENV_DL
+    (28, 162.0, 229.0),   // DMPAPER_ENV_C5
+    (43, 100.0, 148.0),   // DMPAPER_JAPANESE_POSTCARD
+    (66, 420.0, 594.0),   // DMPAPER_A2
+    (70, 105.0, 148.0),   // DMPAPER_A6
+];
+
+/// The paper the driver settings print on, portrait (width, length) in points, read from the
+/// public DEVMODE fields as [`turned_settings`] writes the orientation: `dmPaperWidth` and
+/// `dmPaperLength` when both are set (they override `dmPaperSize`), else a standard
+/// `dmPaperSize`. `None` when the settings don't say (a driver's own form named by its code
+/// alone, a size of zero or less, or settings too short to hold the fields).
+pub fn settings_paper(settings: &craft_print::rgb::DevMode) -> Option<(f64, f64)> {
+    let b = settings.as_bytes();
+    let word = |at: usize| b.get(at..at + 2).map(|w| i16::from_le_bytes([w[0], w[1]]));
+    let fields = u32::from_le_bytes(b.get(DM_FIELDS_AT..DM_FIELDS_AT + 4)?.try_into().ok()?);
+    let pt = |mm: f64| mm * 72.0 / 25.4;
+    let both = DM_PAPERLENGTH | DM_PAPERWIDTH;
+    if fields & both == both {
+        let (width, length) = (word(DM_PAPER_WIDTH_AT)?, word(DM_PAPER_LENGTH_AT)?);
+        // Below the half inch `file.print` takes as a paper, the size is not a paper.
+        let (w, l) = (pt(f64::from(width) / 10.0), pt(f64::from(length) / 10.0));
+        if w > 36.0 && l > 36.0 {
+            return Some((w, l));
+        }
+    }
+    if fields & DM_PAPERSIZE == 0 {
+        return None;
+    }
+    let code = word(DM_PAPER_SIZE_AT)?;
+    DMPAPER_SIZES_MM.iter().find(|p| p.0 == code).map(|p| (pt(p.1), pt(p.2)))
+}
+
+/// Whether the settings turn the page landscape (`dmOrientation` set to `DMORIENT_LANDSCAPE`).
+pub fn settings_landscape(settings: &craft_print::rgb::DevMode) -> bool {
+    let b = settings.as_bytes();
+    let fields = b.get(DM_FIELDS_AT..DM_FIELDS_AT + 4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, u32::from_le_bytes);
+    fields & DM_ORIENTATION != 0 && b.get(DM_ORIENTATION_AT..DM_ORIENTATION_AT + 2) == Some(DMORIENT_LANDSCAPE.to_le_bytes().as_slice())
+}
+
+/// Whether the driver's page of `driver` points is the layout's `paper` (both in the orientation
+/// printed), within the 2 pt a driver's paper may differ from the named size by.
+pub fn driver_paper_matches(driver: (f64, f64), paper: (f64, f64)) -> bool {
+    (driver.0 - paper.0).abs() <= 2.0 && (driver.1 - paper.1).abs() <= 2.0
 }
 
 /// Whether a driver page of `driver` points is the layout's `paper` turned the other way round
@@ -1459,7 +1664,7 @@ pub fn page_rect_top_left(page: &PrintPage) -> (f64, f64, f64, f64) {
 fn print_windows(page: &PrintPage, p: &Value, title: &str, copies: u32) -> Result<Value> {
     let printer = printer_name(p)?;
     let (settings, device_page) = settings_for_layout(&printer, printer_settings(p)?, page.paper)?;
-    if (device_page.paper.0 - page.paper.0).abs() > 2.0 || (device_page.paper.1 - page.paper.1).abs() > 2.0 {
+    if !driver_paper_matches(device_page.paper, page.paper) {
         return Err(other("the driver paper or orientation differs from the print layout; choose the matching paper in Print Settings before printing"));
     }
     let rgb = page_rgb(page)?;
@@ -1559,24 +1764,64 @@ fn require_printing_enabled() -> Result<()> {
 }
 
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
-    do_print(s, p, "file.print")
+    do_print(s, p, "file.print", None)
 }
 
 fn print_one_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let mut q = last_print(s).unwrap_or_else(|| json!({}));
     // A printer remembered from an earlier session may be gone: then the default takes the job,
-    // as the Print dialog falls back (#7410). A list that can't be read decides nothing.
-    if let Ok(listed) = system_printers(s, &q) {
-        let names: Vec<&str> = listed["printers"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str()).collect();
-        drop_vanished_printer(&mut q, &names);
-    }
-    if let (Some(o), Some(extra)) = (q.as_object_mut(), p.as_object()) {
-        for (k, v) in extra {
-            o.insert(k.clone(), v.clone());
+    // as the Print dialog falls back (#7410). A list that can't be read decides nothing. The local
+    // spooler's listing waits for the print job while another thread holds the spooler lock, so
+    // the caller does not wait; an IPP listing does not use that lock and always runs.
+    let listed = if lists_over_ipp(s, &q) { Some(system_printers(s, &q)) } else { try_with_spooler(|| system_printers(s, &q)) };
+    let cmyk = s.active().is_some_and(|d| d.doc.mode == ColorMode::Cmyk);
+    let recheck = match listed {
+        Some(Ok(listed)) => {
+            let names: Vec<&str> = listed["printers"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str()).collect();
+            drop_vanished_printer(&mut q, &names);
+            None
         }
+        Some(Err(_)) => None,
+        // lp takes a named printer even where CUPS does not list it.
+        None if s.printer_source().is_none() && system_spooler() == Some("lp") => None,
+        // A caller's printer needs no recheck when no remembered driver settings can apply.
+        None if p.get("printer").is_some() && (p.get("printerSettings").is_some() || q.get("printerSettings").is_none()) => None,
+        // A print server the caller names is not the one the local list comes from.
+        None if p.get("printServer").and_then(Value::as_str).is_some_and(|v| !v.is_empty()) => None,
+        // Without a remembered printer there is nothing to check.
+        None if q.get("printer").and_then(Value::as_str).is_none_or(str::is_empty) => None,
+        None => Some(Recheck { source: s.printer_source().cloned(), remembered: q.clone(), overrides: p.clone(), cmyk }),
+    };
+    let (kept, fitted) = one_copy(q, p, cmyk);
+    do_print_remembering(s, &fitted, &kept, "file.printOneCopy", recheck)
+}
+
+/// The remembered settings `q` with the caller's `overrides` for one copy: what to remember, and
+/// what to print with.
+fn one_copy(mut q: Value, overrides: &Value, cmyk: bool) -> (Value, Value) {
+    // This copy prints with the fallback, but the remembered settings keep what the user chose:
+    // Print One Copy shows no UI, so a fallback they never saw must not replace their choice.
+    let mut fitted = q.clone();
+    fit_color_handling(&mut fitted, cmyk);
+    for settings in [&mut q, &mut fitted] {
+        if let (Some(o), Some(extra)) = (settings.as_object_mut(), overrides.as_object()) {
+            for (k, v) in extra {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+        settings["copies"] = json!(1);
     }
-    q["copies"] = json!(1);
-    do_print(s, &q, "file.printOneCopy")
+    // Managed colours asked for by name replace the remembered choice, so they are remembered with
+    // the profile this copy prints with: without it the next copy would have none to use.
+    let named = |v: &Value| v.get("printerProfile").and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty());
+    if matches!(overrides.get("colorHandling").and_then(Value::as_str), Some("photocraftManages" | "photoshopManages"))
+        && !named(&q)
+        && named(&fitted)
+        && let Some(o) = q.as_object_mut()
+    {
+        o.insert("printerProfile".into(), fitted["printerProfile"].clone());
+    }
+    (q, fitted)
 }
 
 // ---------- Package ----------
@@ -1586,10 +1831,18 @@ const MAX_EMBEDDED_DEPTH: usize = 8;
 
 /// The linked files `file.package` has collected so far: each is copied once into `links_dir`.
 struct Links<'a> {
+    /// Where the package's `Links` folder will be once the package is installed.
     links_dir: &'a str,
+    /// Where the copies are written meanwhile: the `Links` folder of the build folder.
+    build_links: &'a str,
     /// The open document's file, which relative links are read from.
     document: Option<&'a std::path::Path>,
-    /// (the link's path, its copy's path)
+    /// (lower-case name, file) of the links the open document already has in the package's own `Links`: they keep
+    /// their names.
+    own: &'a [(String, std::path::PathBuf)],
+    /// Whether the session's policy refuses to read a link's file.
+    refused: &'a dyn Fn(&str) -> bool,
+    /// (the link's path, its copy's path once installed)
     copied: Vec<(String, String)>,
     /// Links that could not be copied, or whose use inside embedded contents could not be pointed at the copy.
     missing: Vec<String>,
@@ -1617,15 +1870,21 @@ impl Links<'_> {
         if self.missing.iter().any(|m| m == path) {
             return Ok(None);
         }
+        // A path that is not followed is packaged as missing, like a file that is gone.
+        let Ok(file) = crate::doc_path::resolve_in(path, self.document) else {
+            self.missing.push(path.to_string());
+            return Ok(None);
+        };
         // A name no earlier copy has, ignoring case (macOS and Windows folders do): a
-        // renamed copy can't take the name of another link either. A file already in
-        // Links (an earlier package into the same folder) is never overwritten.
-        let links_dir = self.links_dir;
+        // renamed copy can't take the name of another link either, nor the name a link
+        // already in the folder's `Links` keeps.
+        let (links_dir, build_links, own) = (self.links_dir, self.build_links, self.own);
         let base = file_name(path);
         let taken = |copied: &[(String, String)], n: &str| {
             copied.iter().any(|(_, t)| file_name(t).to_lowercase() == n.to_lowercase())
-                || std::path::Path::new(&join(links_dir, n)).exists()
-                || std::fs::read_dir(links_dir)
+                || own.iter().any(|(name, f)| *name == n.to_lowercase() && *f != file)
+                || std::path::Path::new(&join(build_links, n)).exists()
+                || std::fs::read_dir(build_links)
                     .ok()
                     .into_iter()
                     .flatten()
@@ -1644,15 +1903,19 @@ impl Links<'_> {
             n += 1;
         }
         let t = join(links_dir, &fname);
-        // A path that is not followed is packaged as missing, like a file that is gone.
-        let Ok(file) = crate::doc_path::resolve_in(path, self.document) else {
+        // The path lives in the document, not in the params: a file the session's policy
+        // refuses is packaged as missing, as smart-object renders refuse to read it. Both
+        // spellings are gated, the stored link path as well as the resolved one, and by the
+        // command the renderer reads the file with too. `file.package` sees its own params
+        // (a gate may approve it by `dir`) with the link's `path` added.
+        if (self.refused)(path) || (self.refused)(&file.to_string_lossy()) {
             self.missing.push(path.to_string());
             return Ok(None);
-        };
+        }
         // Only a file PhotoCraft can place is copied; anything else is packaged as missing.
         match read_file(&file.to_string_lossy()).ok().filter(|bytes| crate::file_cmds::import(&fname, bytes).is_ok()) {
             Some(bytes) => {
-                write_file(&t, &bytes)?;
+                write_file(&join(build_links, &fname), &bytes)?;
                 self.copied.push((path.to_string(), t.clone()));
                 Ok(Some(t))
             }
@@ -1742,9 +2005,26 @@ impl Links<'_> {
         }
         let mut t = Session::new();
         t.add_document(inner, None);
-        // Contents that can't be re-rendered at a copy, or written back in their own format, stay as they were.
-        let written = if relinks.iter().all(|(id, path, _)| t.execute("layer.smartObjects.relinkToFile", json!({"layer": id.0, "path": path})).is_ok()) {
-            t.active().and_then(|d| crate::file_cmds::encode(&d.doc, name, None).ok())
+        // Relinked to the copies where they are now (relinking reads them), then pointed at where they will be: the
+        // same bytes. Contents that can't be re-rendered at a copy, or written back in their own format, stay as
+        // they were.
+        let relinked = relinks.iter().all(|(id, path, _)| {
+            let built = join(self.build_links, &file_name(path));
+            t.execute("layer.smartObjects.relinkToFile", json!({"layer": id.0, "path": built})).is_ok()
+        });
+        let written = if relinked {
+            t.active().and_then(|d| {
+                // Only the native format is decoded here, and it keeps the links.
+                let mut doc = (*d.doc).clone();
+                for (id, path, _) in &relinks {
+                    if let Some(layer) = doc.layer_mut(*id)
+                        && let LayerContent::Smart(so) = &mut layer.content
+                    {
+                        so.source = SmartSource::Linked { path: path.clone() };
+                    }
+                }
+                crate::file_cmds::encode(&doc, name, None).ok()
+            })
         } else {
             None
         };
@@ -1766,6 +2046,75 @@ impl Links<'_> {
     }
 }
 
+/// An existing package folder (#14075): without `overwrite` an error naming it, before anything is
+/// written; with it `true`, and the new package later replaces it as a whole (it is not merged
+/// into it). A file or a symbolic link in its place is refused, not removed.
+fn check_package_folder(cmd: &str, folder: &str, overwrite: bool) -> Result<bool> {
+    let Ok(meta) = std::fs::symlink_metadata(folder) else { return Ok(false) };
+    if !meta.is_dir() {
+        let what = if meta.file_type().is_symlink() { "a symbolic link" } else { "a file" };
+        return Err(other(format!("cannot package into {folder}: it is {what}, not a package folder")));
+    }
+    if !overwrite {
+        return Err(bad(cmd, format!("the package folder {folder} already exists: pass \"overwrite\": true to replace it")));
+    }
+    Ok(true)
+}
+
+/// `name` as one folder name: path separators, NUL and other control characters, and the
+/// characters Windows refuses in names (`<>:"/\|?*`) become `_`, leading and trailing dots and
+/// spaces go, and a Windows device name gets a `_`. Other punctuation stays, so a translated
+/// "{name} Folder" that quotes the name (« », 「 」) keeps its quotes (#13098).
+fn package_folder_component(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c }).collect();
+    let s = s.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if s.is_empty() { "package".into() } else { crate::file_cmds::portable_device_name(s.to_string()) }
+}
+
+/// Whether the existing package folder `folder` holds the package of the document `name`: its
+/// document file, in any of the formats Package writes. Only such a folder is replaced: the
+/// folder's name alone does not say whose it is (an older build named the package folder of a
+/// document called "<name> Folder" the same).
+fn holds_package_of(folder: &str, name: &str) -> bool {
+    let file = crate::file_cmds::sanitize(name);
+    ["pcraft", "psd", "psb"].iter().any(|ext| std::path::Path::new(&join(folder, &format!("{file}.{ext}"))).is_file())
+}
+
+/// A sibling of `folder` that does not exist yet: `.<tag>`, numbered when taken. The name does not
+/// repeat the folder's, so it stays short however long that one is.
+fn package_sibling(folder: &str, tag: &str) -> Result<String> {
+    let (parent, _) = folder.rsplit_once('/').ok_or_else(|| other(format!("cannot package into {folder}")))?;
+    (0..1000)
+        .map(|n| if n == 0 { format!("{parent}/.{tag}") } else { format!("{parent}/.{tag}-{n}") })
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .ok_or_else(|| other(format!("cannot package into {folder}: no free name for a temporary folder next to it")))
+}
+
+/// Moves the finished package `built` to `folder`, replacing the old one (`existed`) only now, so
+/// a failure before this leaves it as it was. The old one is moved aside first and put back if
+/// the new one can't take its place.
+fn install_package(built: &str, folder: &str, existed: bool) -> Result<()> {
+    let fail = |e: std::io::Error| other(format!("cannot replace the package folder {folder}: {e}"));
+    if !existed {
+        return std::fs::rename(built, folder).map_err(fail);
+    }
+    // Checked again right before it is moved aside: a file or a symbolic link that took the
+    // folder's place while the package was built is refused and left there, like one found at the
+    // start. (Something can still take its place between this check and the rename.)
+    if !check_package_folder("file.package", folder, true)? {
+        return std::fs::rename(built, folder).map_err(fail);
+    }
+    let old = package_sibling(folder, "package-old")?;
+    std::fs::rename(folder, &old).map_err(fail)?;
+    if let Err(e) = std::fs::rename(built, folder) {
+        return Err(match std::fs::rename(&old, folder) {
+            Ok(()) => fail(e),
+            Err(back) => other(format!("cannot replace the package folder {folder}: {e}; the old package is in {old} ({back})")),
+        });
+    }
+    std::fs::remove_dir_all(&old).map_err(|e| other(format!("the package is in {folder}, but its old copy {old} could not be removed: {e}")))
+}
+
 fn package(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.package";
     let dir = p.get("dir").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(|| bad(cmd, "missing \"dir\" (where to create the package folder)"))?;
@@ -1776,7 +2125,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = std::path::absolute(dir).map_or_else(|_| dir.to_string(), |d| d.to_string_lossy().into_owned());
     let dir = crate::file_cmds::forward_slashes(dir);
     let d = s.active().ok_or(EngineError::NoDocument)?;
-    let mut doc = (*d.doc).clone();
+    let doc = (*d.doc).clone();
     let document = d.path.clone();
     let name = stem(&d.path.clone().unwrap_or_else(|| doc.name.clone()));
     // The native format keeps external links; our PSD writer has no `lnkE` (external linked
@@ -1786,22 +2135,92 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => return Err(bad(cmd, format!("unknown package format `{f}` (pcraft|psd|psb)"))),
         None => "pcraft".into(),
     };
-    let folder = join(&dir, &crate::file_cmds::sanitize(&name));
-    let links_dir = join(&folder, "Links");
-    // Copy every linked file once; relink the copy of the document to the copies.
-    let mut links = Links {
-        links_dir: &links_dir,
-        document: document.as_deref().map(std::path::Path::new),
-        copied: Vec::new(),
-        missing: Vec::new(),
-        warnings: Vec::new(),
-        embedded_done: std::collections::HashMap::new(),
+    let overwrite = match p.get("overwrite") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`overwrite` must be true or false, got {v}")))?,
     };
+    // "<name> Folder", in the interface language when the app installed it (#13098).
+    // `package_folder_component` gives one name (no separator, no `.` or `..`), so the package
+    // folder is always a child of `dir`: replacing it never touches `dir` or anything else in it.
+    let folder_name = s.package_folder_name.as_ref().map_or_else(|| format!("{name} Folder"), |named| named(&name));
+    let folder = join(&dir, &package_folder_component(&folder_name));
+    let existed = check_package_folder(cmd, &folder, overwrite)?;
+    // `overwrite` replaces this document's own package, not another folder that has its name.
+    if existed && !holds_package_of(&folder, &name) {
+        let file = crate::file_cmds::sanitize(&name);
+        return Err(other(format!(
+            "cannot package into {folder}: it does not hold the package of this document (no {file}.{ext} in it), so it is not replaced; choose another destination or move that folder"
+        )));
+    }
+    // The package is built next to `folder` and moved there when done: an earlier package in
+    // `folder` may be the document itself, its links still read from there.
+    let build = package_sibling(&folder, "package-new")?;
+    std::fs::create_dir_all(&dir).and_then(|()| std::fs::create_dir(&build)).map_err(|e| other(format!("cannot create {build}: {e}")))?;
+    let gate = s.authorize;
+    let refused = |link: &str| {
+        let mut req = p.clone();
+        if let Some(o) = req.as_object_mut() {
+            o.insert("path".into(), json!(link));
+        }
+        gate.is_some_and(|gate| gate(cmd, &req).is_err() || gate("layer.smartObjects.updateModifiedContent", &json!({"path": link})).is_err())
+    };
+    let packaged = build_package(doc, document.as_deref(), &name, &ext, &folder, &build, &refused);
+    let result = packaged.and_then(|r| install_package(&build, &folder, existed).map(|()| r));
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&build);
+    }
+    result
+}
+
+/// Writes the package of `doc` into `build`, linked to the paths it will have once `build` is
+/// moved to `folder`.
+fn build_package(mut doc: Document, document: Option<&str>, name: &str, ext: &str, folder: &str, build: &str, refused: &dyn Fn(&str) -> bool) -> Result<Value> {
+    let links_dir = join(folder, "Links");
+    let build_links = join(build, "Links");
+    // Copy every linked file once; relink the copy of the document to the copies.
     let mut relinks: Vec<(photocraft_doc::LayerId, String)> = Vec::new();
     // (layer, the link's old base name, the base name its copy got), for copies renamed by a clash.
     let mut renames: Vec<(photocraft_doc::LayerId, String, String)> = Vec::new();
     // Embedded smart objects whose contents hold links of their own (#14081): the layer and its new contents.
     let mut embedded: Vec<(photocraft_doc::LayerId, String, std::sync::Arc<Vec<u8>>)> = Vec::new();
+    // Packaged into the open package's own folder, a link already in its `Links` keeps its name:
+    // the open document's link then still finds the same file once the folder is replaced, and a
+    // different file with that name takes a numbered one instead. (lower-case name, file)
+    let links_path = std::path::Path::new(&links_dir);
+    let own: Vec<(String, std::path::PathBuf)> = doc
+        .walk()
+        .iter()
+        .filter_map(|(_, _, l)| match &l.content {
+            LayerContent::Smart(so) => match &so.source {
+                SmartSource::Linked { path } => crate::doc_path::resolve_in(path, document.map(std::path::Path::new)).ok(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|file| file.parent() == Some(links_path))
+        .filter_map(|file| Some((file.file_name()?.to_string_lossy().to_lowercase(), file)))
+        .collect();
+    // Two of them whose names differ only in case (two files on a case-sensitive file system, two
+    // spellings of one on a case-insensitive one) can't both keep their names: the new package's
+    // names are unique ignoring case. Refused before the old folder, which they read, is replaced.
+    if let Some((a, b)) = own.iter().enumerate().find_map(|(i, (name, a))| own.iter().skip(i + 1).find(|(n, b)| n == name && b != a).map(|(_, b)| (a, b))) {
+        return Err(other(format!(
+            "cannot package into {folder}: the document links to {} and {}, whose names differ only in case; relink one of them first",
+            a.display(),
+            b.display()
+        )));
+    }
+    let mut links = Links {
+        links_dir: &links_dir,
+        build_links: &build_links,
+        document: document.map(std::path::Path::new),
+        own: &own,
+        refused,
+        copied: Vec::new(),
+        missing: Vec::new(),
+        warnings: Vec::new(),
+        embedded_done: std::collections::HashMap::new(),
+    };
     for (_, _, l) in doc.walk() {
         let LayerContent::Smart(so) = &l.content else { continue };
         let path = match &so.source {
@@ -1843,13 +2262,26 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut t = Session::new();
     t.add_document(doc, None);
+    // Relinked to the copies where they are now (relinking reads them), then pointed at where
+    // they will be: the same bytes.
     for (id, path) in &relinks {
-        t.execute("layer.smartObjects.relinkToFile", json!({"layer": id.0, "path": path}))?;
+        let built = join(&build_links, &file_name(path));
+        t.execute("layer.smartObjects.relinkToFile", json!({"layer": id.0, "path": built}))?;
     }
-    let out = join(&folder, &format!("{}.{ext}", crate::file_cmds::sanitize(&name)));
-    let pdoc = t.active().ok_or(EngineError::NoDocument)?.doc.clone();
+    let mut pdoc = (*t.active().ok_or(EngineError::NoDocument)?.doc).clone();
+    // Only the native format keeps the links; PSD and PSB embed the files, which are read while
+    // the document is written, so there they stay at the copies that exist now.
+    for (id, path) in relinks.iter().filter(|_| ext == "pcraft") {
+        if let Some(layer) = pdoc.layer_mut(*id)
+            && let LayerContent::Smart(so) = &mut layer.content
+        {
+            so.source = SmartSource::Linked { path: path.clone() };
+        }
+    }
+    let file = format!("{}.{ext}", crate::file_cmds::sanitize(name));
     let mut warnings = embedded_warnings;
-    warnings.extend(crate::file_cmds::save_doc(&pdoc, &out, None)?);
+    warnings.extend(crate::file_cmds::save_doc(&pdoc, &join(build, &file), None)?);
+    let out = join(folder, &file);
     Ok(json!({"folder": folder, "document": out, "links": copied.iter().map(|(_, t)| t).collect::<Vec<_>>(), "missing": missing, "warnings": warnings}))
 }
 
@@ -1862,15 +2294,20 @@ fn ps_comment_text(s: &str) -> String {
 }
 
 /// The active layer's path as the Paths panel lists it, last: a shape layer's "<name> Shape
-/// Path", else a layer's "<name> Vector Mask" (#13774). `None` for a layer without either.
+/// Path", else a layer's "<name> Vector Mask" (#13774). `None` for a layer without either, and
+/// for one whose path has no points (an empty vector mask), which the writer would skip.
 pub fn active_layer_path(doc: &Document, active: Option<photocraft_doc::LayerId>) -> Option<(String, &photocraft_doc::Path)> {
     let l = doc.layer(active?)?;
-    match &l.content {
+    let found = match &l.content {
         LayerContent::Shape(sh) => Some((format!("{} Shape Path", l.name), &sh.path)),
         _ => l.vector_mask.as_ref().map(|v| (format!("{} Vector Mask", l.name), &v.path)),
-    }
+    };
+    found.filter(|(_, p)| p.subpaths.iter().any(|sp| !sp.knots.is_empty()))
 }
 
+#[cfg(test)]
+#[path = "print_cmds/paths_export_file_header_tests.rs"]
+mod paths_export_file_header_tests;
 #[cfg(test)]
 #[path = "print_cmds/paths_export_layer_path_tests.rs"]
 mod paths_export_layer_path_tests;
@@ -1886,13 +2323,32 @@ pub fn paths_to_ai(doc: &Document, which: &str) -> Result<(String, usize)> {
 /// by its Paths panel name, and in All Paths (#13774). Coordinates are points (pixels at the
 /// document resolution), y up.
 pub fn paths_to_ai_for(doc: &Document, which: &str, active: Option<photocraft_doc::LayerId>) -> Result<(String, usize)> {
-    paths_to_ai_with(doc, which, None, active)
+    paths_to_ai_titled(doc, which, active, None)
 }
 
-/// [`paths_to_ai_for`] with `saved`, when given, naming one saved path exactly: no reserved word, `path:`
+/// A box value in points: a whole number without decimals, else 4 decimals (#13779).
+fn ai_points(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 { format!("{}", v.round() as i64) } else { format!("{v:.4}") }
+}
+
+/// [`paths_to_ai_for`] with the `%%Title:` of the written file: `title` is its name with
+/// extension, or `None` for the document's name (the text returned without a file). The file
+/// follows the reference application's layout (#13779): its comments, prolog, setup and
+/// graphics state, the path blocks after `%%Note:`, CR line endings and no break after `%%EOF`.
+pub fn paths_to_ai_titled(doc: &Document, which: &str, active: Option<photocraft_doc::LayerId>, title: Option<&str>) -> Result<(String, usize)> {
+    paths_to_ai_titled_with(doc, which, None, active, title)
+}
+
+/// [`paths_to_ai_titled`] with `saved`, when given, naming one saved path exactly: no reserved word, `path:`
 /// prefix or layer name is read, and `which` is ignored. The Export Paths dialog's choices use it, so
 /// they cannot be taken for another path; the plain `which` calls keep their older reading.
-pub fn paths_to_ai_with(doc: &Document, which: &str, saved: Option<&str>, active: Option<photocraft_doc::LayerId>) -> Result<(String, usize)> {
+pub fn paths_to_ai_titled_with(
+    doc: &Document,
+    which: &str,
+    saved: Option<&str>,
+    active: Option<photocraft_doc::LayerId>,
+    title: Option<&str>,
+) -> Result<(String, usize)> {
     let dpi = f64::from(doc.resolution_dpi.max(1.0));
     let k = 72.0 / dpi;
     let (w, h) = (f64::from(doc.size.width) * k, f64::from(doc.size.height) * k);
@@ -1927,14 +2383,15 @@ pub fn paths_to_ai_with(doc: &Document, which: &str, saved: Option<&str>, active
         }
     }
     let mut s = String::new();
-    s.push_str("%!PS-Adobe-2.0 EPSF-1.2\n%%Creator: PhotoCraft\n");
-    s.push_str(&format!("%%Title: ({})\n", ps_comment_text(&doc.name).replace([')', '('], "_")));
-    s.push_str(&format!(
-        "%%BoundingBox: 0 0 {} {}\n%%HiResBoundingBox: 0 0 {w:.4} {h:.4}\n%AI3_Cropmarks: 0 0 {w:.4} {h:.4}\n",
-        w.ceil() as i64,
-        h.ceil() as i64
-    ));
-    s.push_str("%%DocumentProcessColors: Black\n%%EndComments\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n");
+    s.push_str("%!PS-Adobe-2.0\n%%Creator: PhotoCraft\n");
+    s.push_str(&format!("%%Title: ({})\n", ps_comment_text(title.unwrap_or(&doc.name)).replace([')', '(', '\\'], "_")));
+    s.push_str("%%DocumentNeededResources: procset Adobe_packedarray 2.0 0\n%%+ procset Adobe_IllustratorA_AI3 1.0 1\n%%ColorUsage: Black&White\n");
+    let (hw, hh) = (ai_points(w), ai_points(h));
+    s.push_str(&format!("%%BoundingBox: 0 0 {} {}\n%%HiResBoundingBox: 0 0 {hw} {hh}\n%AI3_Cropmarks: 0 0 {hw} {hh}\n", w.ceil() as i64, h.ceil() as i64));
+    s.push_str("%%DocumentPreview: None\n%%EndComments\n");
+    s.push_str("%%BeginProlog\n%%IncludeResource: procset Adobe_packedarray 2.0 0\nAdobe_packedarray /initialize get exec\n%%IncludeResource: procset Adobe_IllustratorA_AI3 1.0 1\n%%EndProlog\n");
+    s.push_str("%%BeginSetup\nAdobe_IllustratorA_AI3 /initialize get exec\nn\n%%EndSetup\n");
+    s.push_str("0.0 0.0 0.0 1.0 k\n0 i 0 J 0 j 1 w 4 M []0 d\n%%Note:\n");
     let pt = |x: f64, y: f64| (x * k, h - y * k);
     let mut n = 0;
     for path in &chosen {
@@ -1984,8 +2441,9 @@ pub fn paths_to_ai_with(doc: &Document, which: &str, saved: Option<&str>, active
         }
         s.push_str("%Adobe_Photoshop_Path_End\n");
     }
-    s.push_str("%%PageTrailer\n%%Trailer\n%%EOF\n");
-    Ok((s, n))
+    s.push_str("%%Trailer\n%%EOF");
+    // CR line endings only, as the reference application writes them.
+    Ok((s.replace('\n', "\r"), n))
 }
 
 fn paths_to_illustrator(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1993,13 +2451,16 @@ fn paths_to_illustrator(s: &mut Session, p: &Value) -> Result<Value> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let which = p.get("paths").and_then(Value::as_str).unwrap_or("all");
     let saved = p.get("savedPath").and_then(Value::as_str);
-    let (text, n) = paths_to_ai_with(&d.doc, which, saved, d.active_layer)?;
+    let out = p.get("path").and_then(Value::as_str).filter(|v| !v.is_empty());
+    // The written file's name is its title; the text returned without a file keeps the document's.
+    let title = out.map(|path| std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path));
+    let (text, n) = paths_to_ai_titled_with(&d.doc, which, saved, d.active_layer, title)?;
     // Document Bounds writes the frame alone (#13771); any other choice must match a path. Only the `paths`
     // choice is that exemption: a saved path that happens to be called `documentBounds` must exist.
     if n == 0 && (saved.is_some() || which != "documentBounds") {
         return Err(bad(cmd, format!("no paths match `{}`", saved.unwrap_or(which))));
     }
-    match p.get("path").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+    match out {
         Some(path) => {
             write_file(path, text.as_bytes())?;
             Ok(json!({"path": path, "paths": n}))
@@ -2019,7 +2480,7 @@ pub fn specs() -> Vec<CommandSpec> {
             CommandSpec { id: $id, label: $label, menu: $menu, shortcut: $sc, params: $params, enabled: $enabled, journal: true, run: $run }
         };
     }
-    const PRINT_PARAMS: &str = r##"{"printerSettings":hex? (Windows driver settings),"printer":name? (default printer),"copies":1..999=1,"duplex":"off|longEdge|shortEdge"? (absent keeps the printer's default),"grayscale":bool=false,"paper":"letter|legal|tabloid|a3|a4|a5|4x6|5x7"|[w,h] pt="letter","orientation":"portrait|landscape"="portrait","center":bool=true,"top":in?,"left":in?,"scale":%=100,"scaleToFit":bool=false,"printable":[x,y,w,h] pt? (the driver's printable area from the paper's top-left, as file.print.page reports it; Scale to Fit Media fits it, else the paper minus 18 pt; a native Windows print reads the driver's own instead),"colorHandling":"printerManages|photocraftManages|noColorManagement"="printerManages","printerProfile":profile? (photocraftManages),"intent":"perceptual|relative|saturation|absolute"="relative","bpc":bool=true,"cornerCropMarks":bool,"centerCropMarks":bool,"registrationMarks":bool,"bleed":in=0 (Functions › Bleed: corner crop marks this far inside the image edge, on the trim line),"description":bool,"labels":bool,"labelText":string? (the label's text, the document's tab title; without it name, active layer and mode/depth; " *" is added when unsaved),"emulsionDown":bool=false (mirror the page left to right, for sublimation and other transfer printing),"output":pdf path? (print to PDF; then "send" defaults to false),"send":bool?,"printServer":"host[:port]|socket path"? (default: the system's CUPS; a named server is always printed to over IPP),"dryRun":bool=false (render the PDF, report the backend command, don't spool; write a PDF only at an explicit output path)} → {pdf:path|null (null without explicit output), imageRect, command:diagnostic array|null, sent, spooler:where the job went|null, backend:"lp|windows|ipp|portal"|null}"##;
+    const PRINT_PARAMS: &str = r##"{"printerSettings":hex? (Windows driver settings),"printer":name? (default printer),"copies":1..999=1,"duplex":"off|longEdge|shortEdge"? (absent keeps the printer's default),"grayscale":bool=false,"paper":"letter|legal|tabloid|a3|a4|a5|4x6|5x7"|[w,h] pt="letter","orientation":"portrait|landscape"="portrait","center":bool=true,"top":in?,"left":in?,"scale":%=100,"scaleToFit":bool=false,"printable":[x,y,w,h] pt? (the driver's printable area from the paper's top-left, as file.print.page reports it; Scale to Fit Media fits it, else the paper minus 18 pt; a native Windows print reads the driver's own instead),"colorHandling":"printerManages|photocraftManages|noColorManagement|separations"="printerManages" (separations writes one grayscale page per CMYK process ink),"printerProfile":profile? (photocraftManages),"intent":"perceptual|relative|saturation|absolute"="relative","bpc":bool=true,"cornerCropMarks":bool,"centerCropMarks":bool,"registrationMarks":bool,"bleed":in=0 (Functions › Bleed: corner crop marks this far inside the image edge, on the trim line),"description":bool,"labels":bool,"labelText":string? (the label's text, the document's tab title; without it name, active layer and mode/depth; " *" is added when unsaved),"emulsionDown":bool=false (mirror the page left to right, for sublimation and other transfer printing),"output":pdf path? (print to PDF; then "send" defaults to false),"send":bool?,"printServer":"host[:port]|socket path"? (default: the system's CUPS; a named server is always printed to over IPP),"dryRun":bool=false (render the PDF, report the backend command, don't spool; write a PDF only at an explicit output path)} → {pdf:path|null (null without explicit output), imageRect, command:diagnostic array|null, sent, spooler:where the job went|null, backend:"lp|windows|ipp|portal"|null}"##;
 
     vec![
         spec!("file.print", "Print…", &["File"], Some("Cmd+P"), PRINT_PARAMS, native_doc, print),
@@ -2048,7 +2509,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Printers",
             menu: &[],
             shortcut: None,
-            params: r##"{} → {printers:[{name, default}], default:name|null} (the system spooler's printers; a name is Print's "printer")"##,
+            params: r##"{"printServer":str? (host[:port] or a socket path, with the system spooler as the default)} → {server:str|null, printers:[{name, default, info?, state?, acceptingJobs?, class?}], default:name|null, note:str?} (a name is Print's "printer". CUPS entries also include info, state, acceptingJobs and class. With no server named, an available system spooler returns its list without a note. On Unix, a named server uses CUPS directly. Without a named server or a spooler, Unix looks for the default CUPS endpoint. An unreachable named CUPS endpoint, an undetected default CUPS endpoint, or an unsupported route returns an empty list with a note. A failed listing request to an available CUPS endpoint returns a command error.)"##,
             enabled: crate::commands::always,
             journal: false,
             run: system_printers,
@@ -2058,7 +2519,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print One Copy",
             &["File"],
             Some("Cmd+Alt+Shift+P"),
-            "{} (the last Print settings, one copy; any Print key overrides)",
+            "{} (the last Print settings, one copy; a remembered printer missing from a nonempty printer list gives way to the default printer, without its driver settings (while another print is in the printer driver, it is checked only by a print that is sent to the local spooler, other than lp); any Print key overrides)",
             native_doc,
             print_one_copy
         ),
@@ -2067,7 +2528,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Package…",
             &["File"],
             None,
-            r##"{"dir":folder,"format":"pcraft|psd|psb"="pcraft"} → {folder, document, links, missing} (copies the document and its linked files into <dir>/<name>/, relinked to Links/)"##,
+            r##"{"dir":folder,"format":"pcraft|psd|psb"="pcraft","overwrite":bool=false} → {folder, document, links, missing} (copies the document and its linked files into <dir>/<name> Folder/ (" Folder" in the interface language in the app), relinked to Links/; an existing package folder is an error unless overwrite, which replaces that folder as a whole)"##,
             native_doc,
             package
         ),
@@ -2083,6 +2544,9 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+#[cfg(test)]
+#[path = "print_cmds/separations_tests.rs"]
+mod separations_tests;
 #[cfg(test)]
 #[path = "print_cmds/tests.rs"]
 mod tests;
@@ -2103,12 +2567,19 @@ mod paths_export_smooth_operators_tests;
 #[path = "print_cmds/package_clash_name_tests.rs"]
 mod package_clash_name_tests;
 #[cfg(test)]
+#[path = "print_cmds/package_folder_name_tests.rs"]
+mod package_folder_name_tests;
+#[cfg(test)]
 #[path = "print_cmds/package_layer_rename_tests.rs"]
 mod package_layer_rename_tests;
 
 #[cfg(test)]
 #[path = "print_cmds/package_nested_links_tests.rs"]
 mod package_nested_links_tests;
+
+#[cfg(test)]
+#[path = "print_cmds/package_overwrite_tests.rs"]
+mod package_overwrite_tests;
 
 #[cfg(test)]
 #[path = "print_cmds/package_psd_embedded_tests.rs"]
